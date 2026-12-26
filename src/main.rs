@@ -124,6 +124,21 @@ enum Control {
     ReloadThemes,
     /// Quit an already-running ZapFast, which closing its window leaves in the tray.
     Quit,
+    /// Send a native WhatsApp sound sticker (WebP + Ogg/Opus) via the running ZapFast instance.
+    SendSoundSticker {
+        /// Destination chat JID (e.g. `120363...@g.us`, `self`) or exact chat title (e.g. `py`).
+        #[arg(long)]
+        chat: String,
+        /// Path to the 512x512 WebP sticker file.
+        #[arg(long)]
+        webp: std::path::PathBuf,
+        /// Path to the Ogg/Opus audio file (48 kHz mono).
+        #[arg(long)]
+        audio: std::path::PathBuf,
+        /// Audio duration in seconds (1..=15).
+        #[arg(long)]
+        seconds: Option<u32>,
+    },
 }
 
 impl Control {
@@ -132,6 +147,7 @@ impl Control {
         match self {
             Control::ReloadThemes => "reload-themes",
             Control::Quit => "quit",
+            Control::SendSoundSticker { .. } => "ping",
         }
     }
 }
@@ -157,6 +173,10 @@ fn control(command: &Control, sent: single_instance::Sent) -> (i32, Option<Strin
                 "The running ZapFast is too old to quit from the command line; use Quit in its tray menu."
                     .to_owned(),
             ),
+        ),
+        (Control::SendSoundSticker { .. }, Sent::NotRunning | Sent::Older) => (
+            1,
+            Some("ZapFast is not running or does not support sound stickers.".to_owned()),
         ),
         (_, Sent::Failed(error)) => (1, Some(format!("Could not reach the running ZapFast: {error}"))),
     }
@@ -214,6 +234,34 @@ fn run() -> eframe::Result<()> {
     // A control command only talks to the running copy: whatever the answer,
     // it never starts ZapFast and never stops a process itself.
     if let Some(command) = &cli.command {
+        if let Control::SendSoundSticker {
+            chat,
+            webp,
+            audio,
+            seconds,
+        } = command
+        {
+            let req = zapfast::sticker_bridge::StickerBridgeRequest {
+                chat: chat.clone(),
+                webp_path: webp.clone(),
+                audio_path: audio.clone(),
+                seconds: *seconds,
+            };
+            match zapfast::sticker_bridge::send_request(&discovered.runtime, &req) {
+                Ok(info) => {
+                    let resp = zapfast::sticker_bridge::StickerBridgeResponse::success(info);
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                    return Ok(());
+                }
+                Err(error) => {
+                    let resp =
+                        zapfast::sticker_bridge::StickerBridgeResponse::failure(error.clone());
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         let (code, message) = control(
             command,
             single_instance::send(&discovered.runtime, command.verb()),

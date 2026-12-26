@@ -656,6 +656,21 @@ pub enum Command {
         path: PathBuf,
         quoting: Option<crate::model::ReplyTarget>,
     },
+    /// Sends a native WhatsApp sound sticker (WebP + Ogg/Opus) over the local bridge.
+    SendSoundSticker {
+        chat: String,
+        webp_path: PathBuf,
+        audio_path: PathBuf,
+        seconds: Option<u32>,
+        reply: crate::sticker_bridge::SoundStickerReply,
+    },
+    /// Internal: prepared sound sticker ready to archive and transmit.
+    OutboundSoundSticker {
+        chat: ChatId,
+        row: Box<Message>,
+        raw: Vec<u8>,
+        reply: crate::sticker_bridge::SoundStickerReply,
+    },
     /// Saves a sticker file.
     SaveSticker {
         path: PathBuf,
@@ -2144,6 +2159,10 @@ impl Backend {
             let _ = events.send(event);
             self.demo_waker.wake();
         }
+    }
+
+    pub fn command_sender(&self) -> mpsc::UnboundedSender<Command> {
+        self.commands.clone()
     }
 
     pub fn poll(&self) -> Vec<Event> {
