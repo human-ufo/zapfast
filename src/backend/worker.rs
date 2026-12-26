@@ -29,7 +29,7 @@ use whatsapp_rust::send::{PinDuration, RevokeType};
 use whatsapp_rust::types::events as wa_events;
 use whatsapp_rust::types::message::{EncMediaType, MessageInfo, MessageSource};
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
-use whatsapp_rust::upload::UploadOptions;
+use whatsapp_rust::upload::{UploadOptions, UploadResponse};
 use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::iq::abprops;
@@ -8830,6 +8830,19 @@ impl Worker {
                 path,
                 quoting,
             } => self.send_sticker(chat, path, quoting),
+            Command::SendSoundSticker {
+                chat,
+                webp_path,
+                audio_path,
+                seconds,
+                reply,
+            } => self.send_sound_sticker(chat, webp_path, audio_path, seconds, reply),
+            Command::OutboundSoundSticker {
+                chat,
+                row,
+                raw,
+                reply,
+            } => self.outbound_sound_sticker(chat, *row, raw, reply),
             Command::SaveSticker { path } => self.favorite_sticker(&path),
             Command::RemoveRecentSticker { path } => self.remove_recent_sticker(&path),
             Command::ForgetSticker { path } => self.unfavorite_sticker(&path),
@@ -13711,6 +13724,252 @@ impl Worker {
         });
     }
 
+    fn resolve_sound_sticker_chat(&self, raw_target: &str) -> Result<ChatId, String> {
+        let target = raw_target.trim();
+        if target.is_empty() {
+            return Err("Target chat cannot be empty".to_owned());
+        }
+        if target.eq_ignore_ascii_case("self") {
+            let me = self.me();
+            if me.is_empty() {
+                return Err("Own WhatsApp JID is not ready yet".to_owned());
+            }
+            return Ok(me);
+        }
+        if target.contains('@') {
+            if Self::jid_of(target).is_none() {
+                return Err(format!("Invalid WhatsApp JID: {target}"));
+            }
+            return Ok(self.canonical_str(target));
+        }
+        let chats = self
+            .archive
+            .chats()
+            .map_err(|error| format!("Could not read chats from archive: {error}"))?;
+        let matches: Vec<ChatId> = chats
+            .into_iter()
+            .filter(|chat| chat.name.trim().eq_ignore_ascii_case(target))
+            .map(|chat| chat.id)
+            .collect();
+        match matches.len() {
+            0 => Err(format!("No chat found with exact name '{target}'")),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            n => Err(format!(
+                "Multiple chats ({n}) match '{target}'; pass an explicit JID"
+            )),
+        }
+    }
+
+    fn send_sound_sticker(
+        &mut self,
+        raw_chat: String,
+        webp_path: PathBuf,
+        audio_path: PathBuf,
+        seconds: Option<u32>,
+        reply: crate::sticker_bridge::SoundStickerReply,
+    ) {
+        let chat = match self.resolve_sound_sticker_chat(&raw_chat) {
+            Ok(chat) => chat,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if self.blocklist.contains(&self.canonical_str(&chat)) {
+            let _ = reply.send(Err("Target chat is blocked".to_owned()));
+            return;
+        }
+        let Some(client) = self.connected_client() else {
+            let _ = reply.send(Err("ZapFast is not connected to WhatsApp".to_owned()));
+            return;
+        };
+        let commands = self.commands.clone();
+        let dir = self.dirs.media_cache_dir();
+        let me = self.me();
+
+        tokio::spawn(async move {
+            const MAX_SOUND_STICKER_BYTES: usize = 950_000;
+            async fn read_bounded(
+                path: &Path,
+                limit: usize,
+                label: &str,
+            ) -> Result<Vec<u8>, String> {
+                use tokio::io::AsyncReadExt;
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|error| format!("Failed opening {label}: {error}"))?;
+                let mut buf = Vec::new();
+                file.take((limit + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|error| format!("Failed reading {label}: {error}"))?;
+                if buf.is_empty() || buf.len() > limit {
+                    return Err(format!(
+                        "{label} size ({} bytes) is outside valid WhatsApp sound sticker limits",
+                        buf.len()
+                    ));
+                }
+                Ok(buf)
+            }
+
+            let outcome: Result<(Message, Vec<u8>), String> = async {
+                let webp_bytes = read_bounded(&webp_path, MAX_SOUND_STICKER_BYTES, "WebP").await?;
+                let audio_bytes =
+                    read_bounded(&audio_path, MAX_SOUND_STICKER_BYTES, "Audio").await?;
+                if audio_bytes.len() < 4 || !audio_bytes.starts_with(b"OggS") {
+                    return Err("Audio file must be a valid Ogg/Opus stream (<= 950 KB)".to_owned());
+                }
+
+                let (animated, width, height) = tokio::task::spawn_blocking({
+                    let bytes = webp_bytes.clone();
+                    move || {
+                        let decoder =
+                            image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
+                                .map_err(|error| error.to_string())?;
+                        let animated = decoder.has_animation();
+                        let (width, height) = image::ImageDecoder::dimensions(&decoder);
+                        Ok::<_, String>((animated, width, height))
+                    }
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+
+                let emojis = crate::sticker_meta::emojis(&webp_bytes);
+                let sticker_upload = client
+                    .upload(
+                        webp_bytes.clone(),
+                        MediaType::Sticker,
+                        UploadOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| format!("WebP upload failed: {error}"))?;
+                let audio_upload = client
+                    .upload(
+                        audio_bytes.clone(),
+                        MediaType::Audio,
+                        UploadOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| format!("Audio upload failed: {error}"))?;
+
+                let proto_msg = build_sound_sticker_proto(
+                    sticker_upload,
+                    audio_upload,
+                    animated,
+                    width,
+                    height,
+                    &emojis,
+                    seconds,
+                    jiff::Timestamp::now().as_millisecond(),
+                )?;
+
+                let id = client.generate_message_id().into_string();
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let sticker_cache_path = media_path(&dir, &chat, &id, "image/webp", None);
+                tokio::fs::write(&sticker_cache_path, &webp_bytes)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let audio_cache_path = derived_media_path(&dir, &chat, &id, "audio", "audio/ogg");
+                if let Err(error) = tokio::fs::write(&audio_cache_path, &audio_bytes).await {
+                    let _ = tokio::fs::remove_file(&sticker_cache_path).await;
+                    return Err(error.to_string());
+                }
+
+                let mut sticker_media = media(
+                    Some(&"image/webp".to_owned()),
+                    Some(webp_bytes.len() as u64),
+                    Some(width),
+                    Some(height),
+                );
+                sticker_media.path = Some(sticker_cache_path);
+
+                let sound_motion = crate::model::Motion {
+                    path: Some(audio_cache_path),
+                    ..Default::default()
+                };
+
+                let row = Message {
+                    id,
+                    chat: chat.clone(),
+                    sender: me,
+                    sender_name: None,
+                    from_me: true,
+                    timestamp: crate::util::now(),
+                    content: Content::Sticker {
+                        media: sticker_media,
+                        animated,
+                        audio: Some(sound_motion),
+                    },
+                    status: Delivery::Pending,
+                    delivered_at: None,
+                    read_at: None,
+                    quoted: None,
+                    reactions: Vec::new(),
+                    history_order: None,
+                    edited: false,
+                    mentions: Vec::new(),
+                    forwarded: false,
+                    thumbnail: None,
+                };
+                Ok((row, proto_msg.encode_to_vec()))
+            }
+            .await;
+
+            match outcome {
+                Ok((row, raw)) => {
+                    if commands
+                        .send(Command::OutboundSoundSticker {
+                            chat,
+                            row: Box::new(row),
+                            raw,
+                            reply,
+                        })
+                        .is_err()
+                    {
+                        log::warn!("worker stopped before dispatching OutboundSoundSticker");
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
+        });
+    }
+
+    fn outbound_sound_sticker(
+        &mut self,
+        chat: ChatId,
+        row: Message,
+        raw: Vec<u8>,
+        reply: crate::sticker_bridge::SoundStickerReply,
+    ) {
+        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
+            let _ = reply.send(Err("Not connected to WhatsApp".to_owned()));
+            return;
+        };
+        let Ok(mut message) = wa::Message::decode_from_slice(&raw) else {
+            let _ = reply.send(Err("Could not encode the sound sticker".to_owned()));
+            return;
+        };
+        let expiration = self.apply_ephemeral(&chat, &mut message);
+        let archived_raw = attachment_archive_raw(&message);
+        let id = row.id.clone();
+        self.store_message(row, Some(archived_raw), None);
+        tokio::spawn(send_outgoing_tracked(
+            client,
+            self.commands.clone(),
+            chat,
+            jid,
+            id,
+            message,
+            expiration,
+            None,
+            Some(reply),
+        ));
+    }
+
     /// Dispatches a selected GIF with its explicit quote and returns both on refusal.
     fn send_gif(&mut self, chat: ChatId, gif: Gif, quoting: Option<crate::model::ReplyTarget>) {
         let quote = match self.quote_target(&chat, quoting.as_ref()) {
@@ -14114,6 +14373,76 @@ fn apply_ephemeral_expiration(message: &mut wa::Message, expiration: Option<u32>
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_sound_sticker_proto(
+    sticker_upload: UploadResponse,
+    audio_upload: UploadResponse,
+    animated: bool,
+    width: u32,
+    height: u32,
+    emojis: &[String],
+    seconds: Option<u32>,
+    sent_ts_ms: i64,
+) -> Result<wa::Message, String> {
+    let mut audio_opts = AudioOptions::default()
+        .with_mimetype("audio/ogg; codecs=opus".to_owned())
+        .with_ptt(false);
+    if let Some(secs) = seconds.filter(|s| *s > 0) {
+        audio_opts = audio_opts.with_duration_seconds(secs.min(15));
+    }
+    let audio_proto = audio_message(audio_upload, audio_opts)
+        .audio_message
+        .into_option()
+        .ok_or_else(|| "Could not build AudioMessage payload".to_owned())?;
+
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.url = Some(sticker_upload.url);
+    sticker.direct_path = Some(sticker_upload.direct_path);
+    sticker.media_key = Some(sticker_upload.media_key.to_vec());
+    sticker.file_enc_sha256 = Some(sticker_upload.file_enc_sha256.to_vec());
+    sticker.file_sha256 = Some(sticker_upload.file_sha256.to_vec());
+    sticker.file_length = Some(sticker_upload.file_length);
+    sticker.mimetype = Some("image/webp".to_owned());
+    sticker.media_key_timestamp = Some(sticker_upload.media_key_timestamp);
+    sticker.is_animated = Some(animated);
+    sticker.width = Some(width);
+    sticker.height = Some(height);
+
+    Ok(wrap_sound_sticker_proto(
+        sticker,
+        audio_proto,
+        emojis,
+        sent_ts_ms,
+    ))
+}
+
+fn wrap_sound_sticker_proto(
+    mut sticker: wa::message::StickerMessage,
+    audio_proto: wa::message::AudioMessage,
+    emojis: &[String],
+    sent_ts_ms: i64,
+) -> wa::Message {
+    let emoji_joined = if emojis.is_empty() {
+        "🔊".to_owned()
+    } else {
+        emojis.join("")
+    };
+    sticker.sticker_sent_ts = Some(sent_ts_ms);
+    sticker.premium = Some(0);
+    sticker.emojis = Some(emoji_joined);
+    sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+        audio_proto,
+    )));
+
+    let mut inner = wa::Message::default();
+    inner.sticker_message = MessageField::some(sticker);
+    let mut wrapper = wa::message::FutureProofMessage::default();
+    wrapper.message = MessageField::some(inner);
+    let mut outer = wa::Message::default();
+    outer.audio_sticker_message = MessageField::some(wrapper);
+    outer
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_outgoing(
     client: Arc<Client>,
     commands: mpsc::UnboundedSender<Command>,
@@ -14123,6 +14452,32 @@ async fn send_outgoing(
     message: wa::Message,
     ephemeral_expiration: Option<u32>,
     done: Option<oneshot::Sender<()>>,
+) {
+    send_outgoing_tracked(
+        client,
+        commands,
+        chat,
+        jid,
+        id,
+        message,
+        ephemeral_expiration,
+        done,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_outgoing_tracked(
+    client: Arc<Client>,
+    commands: mpsc::UnboundedSender<Command>,
+    chat: ChatId,
+    jid: Jid,
+    id: String,
+    message: wa::Message,
+    ephemeral_expiration: Option<u32>,
+    done: Option<oneshot::Sender<()>>,
+    reply: Option<crate::sticker_bridge::SoundStickerReply>,
 ) {
     let result = async {
         if jid.is_group() {
@@ -14176,6 +14531,19 @@ async fn send_outgoing(
     .await;
     if let Some(done) = done {
         let _ = done.send(());
+    }
+    if let Some(reply) = reply {
+        match &result {
+            Ok(()) => {
+                let _ = reply.send(Ok(crate::sticker_bridge::StickerSentInfo {
+                    chat_id: chat.clone(),
+                    message_id: id.clone(),
+                }));
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error.clone()));
+            }
+        }
     }
     let _ = commands.send(Command::Sent {
         chat,
@@ -31974,6 +32342,45 @@ mod lottie_sticker_tests {
         ));
         let sound = sticker_audio_of(message.base_message()).expect("sound");
         assert_eq!(sound.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+    }
+
+    #[test]
+    fn outbound_sound_sticker_proto_classifies_as_sticker_media() {
+        use whatsapp_rust::wacore::send::{media_type_from_message, stanza_type_from_message};
+
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.url = Some("https://mmg.whatsapp.net/v/t62.15575-24/mock".to_owned());
+        sticker.direct_path = Some("/v/t62.15575-24/mock".to_owned());
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.is_animated = Some(true);
+        sticker.width = Some(512);
+        sticker.height = Some(512);
+
+        let mut audio = wa::message::AudioMessage::default();
+        audio.url = Some("https://mmg.whatsapp.net/v/t62.7117-24/mock".to_owned());
+        audio.direct_path = Some("/v/t62.7117-24/mock".to_owned());
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        audio.ptt = Some(false);
+        audio.seconds = Some(4);
+
+        let built = wrap_sound_sticker_proto(sticker, audio, &["🔥".to_owned()], 1_798_000_000_000);
+
+        let decoded = wa::Message::decode_from_slice(&built.encode_to_vec()).expect("decodes");
+        assert!(decoded.audio_sticker_message.is_set());
+        assert_eq!(media_type_from_message(&decoded), Some("sticker"));
+        assert_eq!(stanza_type_from_message(&decoded), "media");
+        assert!(matches!(
+            classify(&decoded),
+            Some(Content::Sticker { media, animated: true, audio: Some(_) })
+                if media.mime == "image/webp"
+        ));
+        let stk = sticker_of(decoded.base_message()).expect("inner sticker");
+        assert_eq!(stk.emojis.as_deref(), Some("🔥"));
+        assert_eq!(stk.premium, Some(0));
+        let sound = sticker_audio_of(decoded.base_message()).expect("sound");
+        assert_eq!(sound.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+        assert_eq!(sound.seconds, Some(4));
+        assert_eq!(sound.ptt, Some(false));
     }
 
     #[test]

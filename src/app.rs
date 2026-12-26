@@ -1070,6 +1070,9 @@ pub struct App {
     reopen: bool,
     /// Requests received from later launches.
     control_commands: Option<std::sync::Arc<std::sync::Mutex<Vec<ControlCommand>>>>,
+    /// Active backend command channel exposed to the local sound-sticker Unix socket bridge.
+    sticker_bridge_target:
+        Option<std::sync::Arc<std::sync::Mutex<tokio::sync::mpsc::UnboundedSender<Command>>>>,
     /// Chats and messages from clicked notifications, with their tokens.
     notification_opens: std::sync::Arc<std::sync::Mutex<Vec<crate::notify::Click>>>,
     /// The activation token of the latest clicked notification, kept for the
@@ -1606,6 +1609,11 @@ impl App {
     /// Single-instance guard used by later launches.
     pub fn set_remote_control(&mut self, guard: &Guard) {
         self.control_commands = Some(guard.commands());
+        let target = std::sync::Arc::new(std::sync::Mutex::new(
+            self.account().backend.command_sender(),
+        ));
+        crate::sticker_bridge::start(&self.dirs.runtime, std::sync::Arc::clone(&target));
+        self.sticker_bridge_target = Some(target);
     }
 
     /// Creates a disconnected app and event sender for demos and tests.
@@ -1962,6 +1970,7 @@ impl App {
             wayland: wayland_session(),
             reopen: false,
             control_commands: None,
+            sticker_bridge_target: None,
             notification_opens: Default::default(),
             window_activation: Default::default(),
             notifications: Default::default(),
@@ -2143,6 +2152,10 @@ impl App {
         self.clear_account_ui();
         self.active = index;
         self.adding_account = false;
+        if let Some(target) = &self.sticker_bridge_target {
+            *target.lock().unwrap_or_else(|p| p.into_inner()) =
+                self.account().backend.command_sender();
+        }
         if let Some(abandoned) = abandoned {
             self.remove_account(abandoned);
         }
