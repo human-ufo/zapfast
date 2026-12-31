@@ -671,6 +671,16 @@ pub enum Command {
         raw: Vec<u8>,
         reply: crate::sticker_bridge::SoundStickerReply,
     },
+    /// Queries the current WhatsApp link status (and optionally live QR/pair code) over the local bridge.
+    QueryLinkStatus {
+        include_qr: bool,
+        reply: crate::sticker_bridge::LinkStatusReply,
+    },
+    /// Requests a phone-number pairing code over the local bridge and returns it to the caller.
+    PairWithPhoneBridge {
+        phone: String,
+        reply: crate::sticker_bridge::PairPhoneReply,
+    },
     /// Saves a sticker file.
     SaveSticker {
         path: PathBuf,
@@ -1304,6 +1314,7 @@ pub enum Command {
     },
     /// Internal pairing-code result.
     PairCode {
+        generation: u64,
         result: Result<String, String>,
     },
     /// Internal account read-receipt setting.

@@ -1404,6 +1404,8 @@ pub async fn run(
         status: LinkStatus::Starting,
         pairing_phone: None,
         pair_code: None,
+        pair_code_generation: 0,
+        pair_code_in_flight: false,
         qr: None,
         syncing: false,
         sync_deadline: None,
@@ -2016,6 +2018,8 @@ struct Worker {
     status: LinkStatus,
     pairing_phone: Option<String>,
     pair_code: Option<String>,
+    pair_code_generation: u64,
+    pair_code_in_flight: bool,
     qr: Option<String>,
     syncing: bool,
     sync_deadline: Option<Instant>,
@@ -4912,6 +4916,8 @@ impl Worker {
             E::PairingCodeError(error) => {
                 self.pair_code = None;
                 self.pairing_phone = None;
+                self.pair_code_in_flight = false;
+                self.pair_code_generation = self.pair_code_generation.wrapping_add(1);
                 self.emit(Event::Error(
                     crate::i18n::gettext(self.locale, "Could not link by phone number: {}")
                         .replacen("{}", &error.error.to_string(), 1),
@@ -4944,6 +4950,8 @@ impl Worker {
                 self.qr = None;
                 self.pair_code = None;
                 self.pairing_phone = None;
+                self.pair_code_in_flight = false;
+                self.pair_code_generation = self.pair_code_generation.wrapping_add(1);
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
                 self.set_status(LinkStatus::Connecting);
             }
@@ -5626,6 +5634,8 @@ impl Worker {
         self.qr = None;
         self.pair_code = None;
         self.pairing_phone = None;
+        self.pair_code_in_flight = false;
+        self.pair_code_generation = self.pair_code_generation.wrapping_add(1);
         self.set_syncing(false);
         let session = self.dirs.session_db();
         for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -8843,6 +8853,12 @@ impl Worker {
                 raw,
                 reply,
             } => self.outbound_sound_sticker(chat, *row, raw, reply),
+            Command::QueryLinkStatus { include_qr, reply } => {
+                self.query_link_status(include_qr, reply)
+            }
+            Command::PairWithPhoneBridge { phone, reply } => {
+                self.pair_with_phone_bridge(phone, reply)
+            }
             Command::SaveSticker { path } => self.favorite_sticker(&path),
             Command::RemoveRecentSticker { path } => self.remove_recent_sticker(&path),
             Command::ForgetSticker { path } => self.unfavorite_sticker(&path),
@@ -10239,41 +10255,56 @@ impl Worker {
                     ));
                     return;
                 };
+                self.pair_code_generation = self.pair_code_generation.wrapping_add(1);
+                let generation = self.pair_code_generation;
+                self.pair_code_in_flight = true;
                 self.pairing_phone = Some(phone.clone());
                 self.pair_code = None;
                 let status = self.unlinked();
                 self.set_status(status);
                 let commands = self.commands.clone();
                 tokio::spawn(async move {
-                    let result = client
-                        .pair_with_code(PairCodeOptions {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(28),
+                        client.pair_with_code(PairCodeOptions {
                             phone_number: phone,
                             ..Default::default()
-                        })
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = commands.send(Command::PairCode { result });
+                        }),
+                    )
+                    .await
+                    .map_err(|_| "Timed out waiting for WhatsApp pairing code".to_owned())
+                    .and_then(|res| res.map_err(|error| error.to_string()));
+                    let _ = commands.send(Command::PairCode { generation, result });
                 });
             }
-            Command::PairCode { result } => match result {
-                Ok(code) => {
-                    self.pair_code = Some(code);
-                    let status = self.unlinked();
-                    self.set_status(status);
+            Command::PairCode { generation, result } => {
+                if generation != self.pair_code_generation {
+                    return;
                 }
-                Err(error) => {
-                    self.pairing_phone = None;
-                    self.emit(Event::Error(
-                        crate::i18n::gettext(
-                            self.locale,
-                            "Could not link by phone number: {error}",
-                        )
-                        .replace("{error}", &error.to_string()),
-                    ));
-                    let status = self.unlinked();
-                    self.set_status(status);
+                self.pair_code_in_flight = false;
+                if self.status.is_connected() {
+                    return;
                 }
-            },
+                match result {
+                    Ok(code) => {
+                        self.pair_code = Some(code);
+                        let status = self.unlinked();
+                        self.set_status(status);
+                    }
+                    Err(error) => {
+                        self.pairing_phone = None;
+                        self.emit(Event::Error(
+                            crate::i18n::gettext(
+                                self.locale,
+                                "Could not link by phone number: {error}",
+                            )
+                            .replace("{error}", &error.to_string()),
+                        ));
+                        let status = self.unlinked();
+                        self.set_status(status);
+                    }
+                }
+            }
             Command::Unlink => {
                 let answered = if let Some(client) = self.client.clone() {
                     // The logged-out event clears this side either way; a
@@ -13758,6 +13789,118 @@ impl Worker {
                 "Multiple chats ({n}) match '{target}'; pass an explicit JID"
             )),
         }
+    }
+
+    fn query_link_status(&self, include_qr: bool, reply: crate::sticker_bridge::LinkStatusReply) {
+        let info = match &self.status {
+            LinkStatus::Starting => crate::sticker_bridge::LinkStatusInfo {
+                status: "starting".to_owned(),
+                connected: false,
+                qr: None,
+                pair_code: None,
+                error: None,
+            },
+            LinkStatus::Unlinked { qr, pair_code, .. } => crate::sticker_bridge::LinkStatusInfo {
+                status: "unlinked".to_owned(),
+                connected: false,
+                qr: if include_qr { qr.clone() } else { None },
+                pair_code: if include_qr { pair_code.clone() } else { None },
+                error: None,
+            },
+            LinkStatus::Connecting => crate::sticker_bridge::LinkStatusInfo {
+                status: "connecting".to_owned(),
+                connected: false,
+                qr: None,
+                pair_code: None,
+                error: None,
+            },
+            LinkStatus::Connected => crate::sticker_bridge::LinkStatusInfo {
+                status: "connected".to_owned(),
+                connected: true,
+                qr: None,
+                pair_code: None,
+                error: None,
+            },
+            LinkStatus::Disconnected { reason } => crate::sticker_bridge::LinkStatusInfo {
+                status: "disconnected".to_owned(),
+                connected: false,
+                qr: None,
+                pair_code: None,
+                error: Some(reason.clone()),
+            },
+            LinkStatus::LoggedOut => crate::sticker_bridge::LinkStatusInfo {
+                status: "logged_out".to_owned(),
+                connected: false,
+                qr: None,
+                pair_code: None,
+                error: None,
+            },
+            LinkStatus::Failed(error) => crate::sticker_bridge::LinkStatusInfo {
+                status: "failed".to_owned(),
+                connected: false,
+                qr: None,
+                pair_code: None,
+                error: Some(error.clone()),
+            },
+        };
+        let _ = reply.send(info);
+    }
+
+    fn pair_with_phone_bridge(
+        &mut self,
+        phone: String,
+        reply: crate::sticker_bridge::PairPhoneReply,
+    ) {
+        let digits = match crate::sticker_bridge::normalize_pair_phone(&phone) {
+            Ok(digits) => digits,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if self.status.is_connected() {
+            let _ = reply.send(Err("ZapFast is already connected to WhatsApp".to_owned()));
+            return;
+        }
+        if !matches!(self.status, LinkStatus::Unlinked { .. }) {
+            let _ = reply.send(Err(format!(
+                "ZapFast cannot pair by phone while status is '{}'",
+                self.status.log_label()
+            )));
+            return;
+        }
+        if self.pair_code_in_flight {
+            let _ = reply.send(Err(
+                "A phone pairing request is already in progress".to_owned()
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            let _ = reply.send(Err("Not connected to WhatsApp yet".to_owned()));
+            return;
+        };
+        self.pair_code_generation = self.pair_code_generation.wrapping_add(1);
+        let generation = self.pair_code_generation;
+        self.pair_code_in_flight = true;
+        self.pairing_phone = Some(digits.clone());
+        self.pair_code = None;
+        let status = self.unlinked();
+        self.set_status(status);
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(28),
+                client.pair_with_code(PairCodeOptions {
+                    phone_number: digits,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|_| "Timed out waiting for WhatsApp pairing code".to_owned())
+            .and_then(|res| res.map_err(|error| error.to_string()));
+            let _ = reply.send(result.clone());
+            let _ = commands.send(Command::PairCode { generation, result });
+        });
     }
 
     fn send_sound_sticker(
@@ -23948,6 +24091,8 @@ mod receipt_tests {
             status: LinkStatus::Connected,
             pairing_phone: None,
             pair_code: None,
+            pair_code_generation: 0,
+            pair_code_in_flight: false,
             qr: None,
             syncing: false,
             sync_deadline: None,
@@ -32431,5 +32576,170 @@ mod extended_poll_tests {
         let mut message = wa::Message::default();
         message.poll_creation_message_v5 = MessageField::some(poll());
         assert!(matches!(classify(&message), Some(Content::Poll { .. })));
+    }
+}
+
+#[cfg(test)]
+mod pairing_bridge_tests {
+    use super::*;
+
+    async fn query(worker: &mut Worker, include_qr: bool) -> crate::sticker_bridge::LinkStatusInfo {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        worker
+            .handle_command(Command::QueryLinkStatus {
+                include_qr,
+                reply: tx,
+            })
+            .await;
+        rx.recv().unwrap()
+    }
+
+    #[tokio::test]
+    async fn query_link_status_reports_all_link_states() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        worker.qr = Some("https://wa.me/settings/linked_devices#sample".to_owned());
+        worker.pair_code = Some("ABCD1234".to_owned());
+        worker.status = worker.unlinked();
+
+        let hidden = query(&mut worker, false).await;
+        assert_eq!(hidden.status, "unlinked");
+        assert!(!hidden.connected);
+        assert!(hidden.qr.is_none());
+        assert!(hidden.pair_code.is_none());
+
+        let exposed = query(&mut worker, true).await;
+        assert_eq!(
+            exposed.qr.as_deref(),
+            Some("https://wa.me/settings/linked_devices#sample")
+        );
+        assert_eq!(exposed.pair_code.as_deref(), Some("ABCD1234"));
+
+        worker.status = LinkStatus::Starting;
+        assert_eq!(query(&mut worker, true).await.status, "starting");
+
+        worker.status = LinkStatus::Connecting;
+        assert_eq!(query(&mut worker, true).await.status, "connecting");
+
+        worker.status = LinkStatus::Disconnected {
+            reason: "network down".to_owned(),
+        };
+        let disc = query(&mut worker, true).await;
+        assert_eq!(disc.status, "disconnected");
+        assert_eq!(disc.error.as_deref(), Some("network down"));
+
+        worker.status = LinkStatus::LoggedOut;
+        assert_eq!(query(&mut worker, true).await.status, "logged_out");
+
+        worker.status = LinkStatus::Failed("bad session".to_owned());
+        let failed = query(&mut worker, true).await;
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error.as_deref(), Some("bad session"));
+
+        worker.status = LinkStatus::Connected;
+        let connected = query(&mut worker, true).await;
+        assert_eq!(connected.status, "connected");
+        assert!(connected.connected);
+        assert!(connected.qr.is_none());
+        assert!(connected.pair_code.is_none());
+    }
+
+    #[tokio::test]
+    async fn pair_with_phone_bridge_enforces_state_inflight_and_generation_guards() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        worker.status = worker.unlinked();
+
+        // Invalid phone rejected.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        worker
+            .handle_command(Command::PairWithPhoneBridge {
+                phone: "123".to_owned(),
+                reply: tx,
+            })
+            .await;
+        assert!(rx.recv().unwrap().is_err());
+
+        // Missing client rejected.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        worker
+            .handle_command(Command::PairWithPhoneBridge {
+                phone: "+5491112345678".to_owned(),
+                reply: tx,
+            })
+            .await;
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err(),
+            "Not connected to WhatsApp yet"
+        );
+
+        // Concurrent in-flight request rejected.
+        worker.pair_code_in_flight = true;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        worker
+            .handle_command(Command::PairWithPhoneBridge {
+                phone: "+5491112345678".to_owned(),
+                reply: tx,
+            })
+            .await;
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err(),
+            "A phone pairing request is already in progress"
+        );
+        worker.pair_code_in_flight = false;
+
+        // Non-unlinked status rejected without overwriting status.
+        worker.status = LinkStatus::Connecting;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        worker
+            .handle_command(Command::PairWithPhoneBridge {
+                phone: "+5491112345678".to_owned(),
+                reply: tx,
+            })
+            .await;
+        assert!(rx.recv().unwrap().unwrap_err().contains("connecting"));
+        assert_eq!(worker.status, LinkStatus::Connecting);
+
+        // Stale PairCode generation ignored.
+        worker.status = worker.unlinked();
+        worker.pair_code_generation = 5;
+        worker.pair_code_in_flight = true;
+        worker
+            .handle_command(Command::PairCode {
+                generation: 4,
+                result: Ok("STALE999".to_owned()),
+            })
+            .await;
+        assert!(worker.pair_code.is_none());
+        assert!(worker.pair_code_in_flight);
+
+        // Matching generation clears in-flight and sets pair_code.
+        worker
+            .handle_command(Command::PairCode {
+                generation: 5,
+                result: Ok("LIVE1234".to_owned()),
+            })
+            .await;
+        assert_eq!(worker.pair_code.as_deref(), Some("LIVE1234"));
+        assert!(!worker.pair_code_in_flight);
+
+        // Already connected rejected and late PairCode does not clobber Connected.
+        worker.status = LinkStatus::Connected;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        worker
+            .handle_command(Command::PairWithPhoneBridge {
+                phone: "+5491112345678".to_owned(),
+                reply: tx,
+            })
+            .await;
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err(),
+            "ZapFast is already connected to WhatsApp"
+        );
+        worker
+            .handle_command(Command::PairCode {
+                generation: 5,
+                result: Err("late timeout".to_owned()),
+            })
+            .await;
+        assert_eq!(worker.status, LinkStatus::Connected);
     }
 }
