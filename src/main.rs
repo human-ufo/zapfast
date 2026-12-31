@@ -139,6 +139,35 @@ enum Control {
         #[arg(long)]
         seconds: Option<u32>,
     },
+    /// Query WhatsApp link status from the running ZapFast instance (JSON, without secrets).
+    PairStatus,
+    /// Fetch and display the live WhatsApp linking QR code from the running ZapFast instance.
+    PairQr {
+        /// Seconds to wait for a QR code while ZapFast connects or rotates refs (0..=60).
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(0..=60))]
+        wait: u64,
+        /// Write the QR code to a private PNG file instead of printing to the terminal.
+        #[arg(long, value_name = "PATH", conflicts_with = "raw")]
+        png: Option<std::path::PathBuf>,
+        /// Print the raw QR payload string instead of terminal blocks.
+        #[arg(long, conflicts_with = "png")]
+        raw: bool,
+        /// Render plain Unicode half-blocks without ANSI color escapes.
+        #[arg(long)]
+        no_ansi: bool,
+    },
+    /// Request an 8-character WhatsApp phone-number pairing code from the running ZapFast instance.
+    PairPhone {
+        /// Phone number including country code (prefer `--phone-stdin` to keep it out of argv).
+        #[arg(long, conflicts_with = "phone_stdin")]
+        phone: Option<String>,
+        /// Read the phone number (including country code) from the first line of stdin.
+        #[arg(long, conflicts_with = "phone")]
+        phone_stdin: bool,
+        /// Print the response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Control {
@@ -147,7 +176,10 @@ impl Control {
         match self {
             Control::ReloadThemes => "reload-themes",
             Control::Quit => "quit",
-            Control::SendSoundSticker { .. } => "ping",
+            Control::SendSoundSticker { .. }
+            | Control::PairStatus
+            | Control::PairQr { .. }
+            | Control::PairPhone { .. } => "ping",
         }
     }
 }
@@ -174,9 +206,15 @@ fn control(command: &Control, sent: single_instance::Sent) -> (i32, Option<Strin
                     .to_owned(),
             ),
         ),
-        (Control::SendSoundSticker { .. }, Sent::NotRunning | Sent::Older) => (
+        (
+            Control::SendSoundSticker { .. }
+            | Control::PairStatus
+            | Control::PairQr { .. }
+            | Control::PairPhone { .. },
+            Sent::NotRunning | Sent::Older,
+        ) => (
             1,
-            Some("ZapFast is not running or does not support sound stickers.".to_owned()),
+            Some("ZapFast is not running or does not support the local bridge.".to_owned()),
         ),
         (_, Sent::Failed(error)) => (1, Some(format!("Could not reach the running ZapFast: {error}"))),
     }
@@ -234,33 +272,11 @@ fn run() -> eframe::Result<()> {
     // A control command only talks to the running copy: whatever the answer,
     // it never starts ZapFast and never stops a process itself.
     if let Some(command) = &cli.command {
-        if let Control::SendSoundSticker {
-            chat,
-            webp,
-            audio,
-            seconds,
-        } = command
-        {
-            let req = zapfast::sticker_bridge::StickerBridgeRequest {
-                chat: chat.clone(),
-                webp_path: webp.clone(),
-                audio_path: audio.clone(),
-                seconds: *seconds,
-            };
-            match zapfast::sticker_bridge::send_request(&discovered.runtime, &req) {
-                Ok(info) => {
-                    let resp = zapfast::sticker_bridge::StickerBridgeResponse::success(info);
-                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
-                    return Ok(());
-                }
-                Err(error) => {
-                    let resp =
-                        zapfast::sticker_bridge::StickerBridgeResponse::failure(error.clone());
-                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
-                    eprintln!("{error}");
-                    std::process::exit(1);
-                }
+        if let Some(code) = handle_bridge_control(command, &discovered.runtime) {
+            if code != 0 {
+                std::process::exit(code);
             }
+            return Ok(());
         }
         let (code, message) = control(
             command,
@@ -1439,5 +1455,354 @@ mod eframe_storage_tests {
             !package.contains("\"ron\""),
             "eframe has the persistence feature back, and reads the window a release before 0.20 saved (#874)"
         );
+    }
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if path.file_name().is_none() {
+        return Err(format!("Invalid destination file path {}", path.display()));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("Refusing to overwrite symlink {}", path.display()));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+
+    struct TempGuard(Option<std::path::PathBuf>);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    let mut created: Option<(std::fs::File, std::path::PathBuf)> = None;
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".zapfast-qr-{pid}-{nanos}-{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((file, candidate));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not create temporary file in {}: {error}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+
+    let (mut file, tmp_path) = created
+        .ok_or_else(|| format!("Could not allocate temporary file in {}", parent.display()))?;
+    let mut guard = TempGuard(Some(tmp_path.clone()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Could not secure {}: {error}", tmp_path.display()))?;
+    }
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("Could not write {}: {error}", tmp_path.display()))?;
+    drop(file);
+
+    // Re-check symlink right before rename; rename replaces the entry without following links.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("Refusing to overwrite symlink {}", path.display()));
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|error| format!("Could not move QR file into {}: {error}", path.display()))?;
+    guard.0 = None;
+    Ok(())
+}
+
+fn read_bounded_line<R: std::io::Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    let mut buf = String::new();
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let n = limited
+        .read_line(&mut buf)
+        .map_err(|error| format!("Could not read phone number from stdin: {error}"))?;
+    if n > max_bytes {
+        return Err(format!(
+            "Phone number input from stdin exceeded {max_bytes} bytes"
+        ));
+    }
+    Ok(buf.trim().to_owned())
+}
+
+fn handle_bridge_control(command: &Control, runtime_dir: &std::path::Path) -> Option<i32> {
+    match command {
+        Control::SendSoundSticker {
+            chat,
+            webp,
+            audio,
+            seconds,
+        } => {
+            let req = zapfast::sticker_bridge::StickerBridgeRequest {
+                chat: chat.clone(),
+                webp_path: webp.clone(),
+                audio_path: audio.clone(),
+                seconds: *seconds,
+            };
+            match zapfast::sticker_bridge::send_request(runtime_dir, &req) {
+                Ok(info) => {
+                    let resp = zapfast::sticker_bridge::StickerBridgeResponse::success(info);
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                    Some(0)
+                }
+                Err(error) => {
+                    let resp =
+                        zapfast::sticker_bridge::StickerBridgeResponse::failure(error.clone());
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                    eprintln!("{error}");
+                    Some(1)
+                }
+            }
+        }
+        Control::PairStatus => {
+            match zapfast::sticker_bridge::query_link_status(runtime_dir, false) {
+                Ok(info) => {
+                    println!("{}", serde_json::to_string(&info).unwrap_or_default());
+                    Some(0)
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    Some(1)
+                }
+            }
+        }
+        Control::PairQr {
+            wait,
+            png,
+            raw,
+            no_ansi,
+        } => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(*wait);
+            loop {
+                match zapfast::sticker_bridge::query_link_status(runtime_dir, true) {
+                    Ok(info) => {
+                        if info.connected {
+                            println!("ZapFast is already connected to WhatsApp.");
+                            return Some(0);
+                        }
+                        if info.status == "failed" {
+                            eprintln!(
+                                "ZapFast pairing failed: {}",
+                                info.error.as_deref().unwrap_or("unknown error")
+                            );
+                            return Some(1);
+                        }
+                        if let Some(qr_text) = info.qr.filter(|s| !s.is_empty()) {
+                            if *raw {
+                                println!("{qr_text}");
+                                return Some(0);
+                            }
+                            let Some(qr) = zapfast::qr::Qr::encode(&qr_text) else {
+                                eprintln!("Failed to encode WhatsApp QR payload.");
+                                return Some(1);
+                            };
+                            if let Some(path) = png {
+                                match qr
+                                    .encode_png(8)
+                                    .and_then(|bytes| write_private_file(path, &bytes))
+                                {
+                                    Ok(()) => {
+                                        println!("{}", path.display());
+                                        return Some(0);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("{error}");
+                                        return Some(1);
+                                    }
+                                }
+                            }
+                            print!("{}", qr.render_terminal(!no_ansi));
+                            return Some(0);
+                        }
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            eprintln!(
+                                "No QR code available within {wait}s (last status: {}).",
+                                info.status
+                            );
+                            return Some(1);
+                        }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(500)));
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return Some(1);
+                    }
+                }
+            }
+        }
+        Control::PairPhone {
+            phone,
+            phone_stdin,
+            json,
+        } => {
+            let emit_err = |error: &str, code: i32| -> Option<i32> {
+                if *json {
+                    println!("{}", serde_json::json!({ "ok": false, "error": error }));
+                }
+                eprintln!("{error}");
+                Some(code)
+            };
+            let raw_phone = if *phone_stdin {
+                match read_bounded_line(std::io::stdin().lock(), 128) {
+                    Ok(line) => line,
+                    Err(error) => return emit_err(&error, 1),
+                }
+            } else if let Some(phone) = phone {
+                phone.clone()
+            } else {
+                return emit_err("Provide either --phone <DIGITS> or --phone-stdin.", 2);
+            };
+            match zapfast::sticker_bridge::request_pair_phone(runtime_dir, &raw_phone) {
+                Ok(code) => {
+                    let formatted = zapfast::sticker_bridge::format_pair_code(&code);
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": true, "pair_code": formatted })
+                        );
+                    } else {
+                        println!("{formatted}");
+                    }
+                    Some(0)
+                }
+                Err(error) => emit_err(&error, 1),
+            }
+        }
+        Control::ReloadThemes | Control::Quit => None,
+    }
+}
+
+#[cfg(test)]
+mod pairing_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_pairing_subcommands_and_enforces_conflicts() {
+        let status = Cli::try_parse_from(["zapfast", "pair-status"]).unwrap();
+        assert!(matches!(status.command, Some(Control::PairStatus)));
+
+        let qr = Cli::try_parse_from(["zapfast", "pair-qr", "--wait", "20", "--no-ansi"]).unwrap();
+        assert!(matches!(
+            qr.command,
+            Some(Control::PairQr {
+                wait: 20,
+                png: None,
+                raw: false,
+                no_ansi: true
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["zapfast", "pair-qr", "--raw", "--png", "/tmp/a.png"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["zapfast", "pair-qr", "--wait", "61"]).is_err());
+
+        let phone =
+            Cli::try_parse_from(["zapfast", "pair-phone", "--phone-stdin", "--json"]).unwrap();
+        assert!(matches!(
+            phone.command,
+            Some(Control::PairPhone {
+                phone: None,
+                phone_stdin: true,
+                json: true
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "zapfast",
+                "pair-phone",
+                "--phone",
+                "5491112345678",
+                "--phone-stdin"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_limit() {
+        assert_eq!(
+            read_bounded_line(std::io::Cursor::new("+5491112345678\n"), 128).unwrap(),
+            "+5491112345678"
+        );
+        let huge = "9".repeat(200);
+        assert!(read_bounded_line(std::io::Cursor::new(huge), 128).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_is_atomic_0600_and_safe_against_links() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // New file gets 0600.
+        let fresh = dir.path().join("qr.png");
+        write_private_file(&fresh, b"png-data-1").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"png-data-1");
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Existing 0644 file replaced with 0600.
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&fresh, b"png-data-2").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"png-data-2");
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Symlink refused and target untouched.
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        let sym = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(write_private_file(&sym, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+
+        // Hardlink replaced atomically without clobbering the other link.
+        let original = dir.path().join("original.txt");
+        std::fs::write(&original, b"precious").unwrap();
+        let hard = dir.path().join("hard.png");
+        std::fs::hard_link(&original, &hard).unwrap();
+        write_private_file(&hard, b"new-qr").unwrap();
+        assert_eq!(std::fs::read(&hard).unwrap(), b"new-qr");
+        assert_eq!(std::fs::read(&original).unwrap(), b"precious");
     }
 }
